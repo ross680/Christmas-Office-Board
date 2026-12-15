@@ -5,17 +5,22 @@ body{font-family:Arial,Helvetica,sans-serif;color:#fff}
 #stage{position:fixed;inset:0;cursor:none;background:
   radial-gradient(ellipse at 80% 90%, rgba(20,90,50,.7), transparent 55%),
   linear-gradient(180deg, #07140f, #0c2418)}
-#vid{position:absolute;inset:0;z-index:2;width:100%;height:100%;object-fit:contain;background:#000;opacity:0;transition:opacity .6s ease;user-select:none;-webkit-user-drag:none}
+#vid{position:absolute;inset:0;z-index:2;width:100%;height:100%;object-fit:contain;background:#000;opacity:0;transition:opacity .35s ease;user-select:none;-webkit-user-drag:none}
 #vid.on{opacity:1}
-#fx{position:absolute;inset:0;z-index:3;pointer-events:none;overflow:hidden}
-.flake{position:absolute;top:0;display:block;border-radius:50%;background:#fff}
-#fade{position:absolute;inset:0;z-index:4;pointer-events:none;background:linear-gradient(to bottom,rgba(0,0,0,.08),transparent 15%,transparent 84%,rgba(0,0,0,.2))}
-#progress{position:absolute;left:0;right:0;bottom:0;z-index:5;height:5px;background:rgba(255,255,255,.08)}
+#hold,#still{position:absolute;inset:0;z-index:3;width:100%;height:100%;object-fit:contain;background:transparent;opacity:0;pointer-events:none;user-select:none;-webkit-user-drag:none}
+#hold{transition:opacity .35s ease}
+#hold.on{opacity:1;transition:none}
+#still.on{opacity:1}
+#fx{position:absolute;inset:0;z-index:4;pointer-events:none;overflow:hidden}
+.flake{position:absolute;top:0;display:block;border-radius:50%;background:#fff;animation-name:fall;animation-timing-function:linear;animation-iteration-count:infinite}
+@keyframes fall{from{transform:translateY(-8vh)}to{transform:translateY(110vh)}}
+#fade{position:absolute;inset:0;z-index:5;pointer-events:none;background:linear-gradient(to bottom,rgba(0,0,0,.08),transparent 15%,transparent 84%,rgba(0,0,0,.2))}
+#progress{position:absolute;left:0;right:0;bottom:0;z-index:6;height:5px;background:rgba(255,255,255,.08)}
 #progress span{display:block;width:0;height:100%;background:var(--gold);box-shadow:0 0 10px var(--gold)}
-#countdown{position:absolute;right:18px;top:14px;z-index:5;box-sizing:border-box;width:520px;height:48px;padding:4px 12px;display:flex;align-items:center;justify-content:flex-end;text-align:right;border:1px solid rgba(244,228,176,.75);border-radius:8px;background:rgba(7,20,15,.82);color:var(--gold);font-size:26px;font-weight:800;letter-spacing:.01em;line-height:1.15;font-variant-numeric:tabular-nums;text-transform:none;white-space:nowrap;pointer-events:none}
+#countdown{position:absolute;right:18px;top:14px;z-index:6;box-sizing:border-box;width:520px;height:48px;padding:4px 12px;display:flex;align-items:center;justify-content:flex-end;text-align:right;border:1px solid rgba(244,228,176,.75);border-radius:8px;background:rgba(7,20,15,.82);color:var(--gold);font-size:26px;font-weight:800;letter-spacing:.01em;line-height:1.15;font-variant-numeric:tabular-nums;text-transform:none;white-space:nowrap;pointer-events:none}
 #countdown:empty{visibility:hidden}
-#counter{position:absolute;right:18px;top:70px;z-index:5;padding:7px 10px;border:1px solid rgba(244,228,176,.5);border-radius:7px;background:rgba(0,0,0,.5);font-size:13px;font-weight:700;letter-spacing:.08em;opacity:0;transition:opacity .2s}
-#controls{position:absolute;left:50%;bottom:24px;z-index:5;transform:translateX(-50%);display:flex;gap:8px;opacity:0;transition:opacity .2s}
+#counter{position:absolute;right:18px;top:70px;z-index:6;padding:7px 10px;border:1px solid rgba(244,228,176,.5);border-radius:7px;background:rgba(0,0,0,.5);font-size:13px;font-weight:700;letter-spacing:.08em;opacity:0;transition:opacity .2s}
+#controls{position:absolute;left:50%;bottom:24px;z-index:6;transform:translateX(-50%);display:flex;gap:8px;opacity:0;transition:opacity .2s}
 #controls button{width:44px;height:38px;border-radius:8px;border:1px solid rgba(244,228,176,.6);background:rgba(0,0,0,.72);color:#fff;font-size:17px;cursor:pointer}
 #stage.awake{cursor:default}
 #stage:hover #controls,#stage:hover #counter{opacity:1}
@@ -26,5 +31,5 @@ body{font-family:Arial,Helvetica,sans-serif;color:#fff}
   #controls button{width:40px;height:36px}
 }
 @media (prefers-reduced-motion: reduce){
-  .flake{opacity:0}
+  .flake{animation:none;opacity:0}
 }

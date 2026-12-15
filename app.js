@@ -1,10 +1,21 @@
 (() => {
-  // Office TV board. One video element, one animation loop, no per-clip listeners.
-  // The playlist is clips.js. There is no GitHub API call.
+  // Office TV player, following the motivational board.
+  // One <video> for the life of the page, one <img> for a still fallback.
+  // Each timer has one slot and is cleared before it is set again.
+  // A generation counter throws away a load that finishes after we have moved on.
+  // The frozen-clip check is a one-second clock, not requestAnimationFrame.
+  // Snow is CSS. A failed clip does not reload the page.
+  // A deploy refresh is a chain of 60-second checks, and it waits while offline.
   const params = new URLSearchParams(location.search);
   const FLAKES = 18;
-  const FAILURES_BEFORE_RELOAD = 3;
   const CURSOR_IDLE_MS = 3000;
+  const RELOAD_RETRY_MS = 10 * 60 * 1000;
+  const NAV_GIVE_UP_MS = 15000;
+  const FULL_LOOP_WAIT_MS = 20000;
+  const OFFLINE_GAP_MS = 1000;
+  const NETWORK_RETRY_MS = 3000;
+  const RELOAD_TICK_MS = 60 * 1000;
+  const ABORT_SRC = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
   function num(key, fallback, min, max) {
     if (!params.has(key)) return fallback;
@@ -16,22 +27,39 @@
   }
 
   const maxClip = num('maxclip', 60, 10, 600);
-  // ?watchdog= still works as an alias for the stall window.
   const stallSeconds = params.has('stall') ? num('stall', 8, 2, 120) : num('watchdog', 8, 2, 120);
+  const loadMs = num('loadms', 20000, 2000, 60000);
+  const stillSeconds = num('still', 15, 5, 120);
   const reloadHours = num('reload', 4, 0, 168);
-  const hardExtraMin = num('hardmin', 15, 0, 240);
   const fresh = params.get('fresh') === '1';
   const debug = params.get('debug') === '1';
   const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   const stage = document.getElementById('stage');
-  const vid = document.getElementById('vid');
+  const hold = document.getElementById('hold');
+  const still = document.getElementById('still');
   const bar = document.querySelector('#progress span');
   const counter = document.getElementById('counter');
   const countdown = document.getElementById('countdown');
   const pauseBtn = document.getElementById('pause');
   const soundBtn = document.getElementById('sound');
   const fx = document.getElementById('fx');
+  const vid = document.getElementById('vid');
+  const holdCtx = hold.getContext('2d', { alpha: false });
+  const sample = document.createElement('canvas');
+  sample.width = 8;
+  sample.height = 8;
+  const sampleCtx = sample.getContext('2d', { willReadFrequently: true });
+
+  vid.muted = true;
+  vid.defaultMuted = true;
+  vid.playsInline = true;
+  vid.setAttribute('playsinline', '');
+  vid.setAttribute('webkit-playsinline', '');
+  vid.setAttribute('muted', '');
+  vid.preload = 'auto';
+  vid.loop = false;
+  try { vid.disablePictureInPicture = true; } catch (e) {}
 
   const store = {
     get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -39,15 +67,6 @@
   };
   if (!store.get('cb_since')) store.set('cb_since', String(Date.now()));
   store.set('cb_loads', String((Number(store.get('cb_loads')) || 0) + 1));
-
-  // Muted has to be set in script. Audible autoplay is what TV browsers block.
-  vid.muted = true;
-  vid.defaultMuted = true;
-  vid.loop = false;
-  vid.playsInline = true;
-  try { vid.disablePictureInPicture = true; } catch (e) {}
-  let wantSound = false;
-  let retriedMuted = false;
 
   function readClips() {
     const list = window.CLIPS;
@@ -69,40 +88,52 @@
     }
   }
 
+  // Clips the TV could not decode stay as stills until the next real page load.
+  // A still that also fails is removed from this list until that same reload.
+  const posterOnly = Object.create(null);
+  let dropped = 0;
+
   let index = 0;
   let generation = 0;
   let expectedSrc = '';
   let paused = false;
-  let failures = 0;
-  let failedGen = -1;
-  let reloading = false;
-  let reloadDue = false;
-  let pendingReload = '';
-  let pendingRecover = '';
-  let mediaLive = false;
-  let armLive = false;
-  let seenPlaying = false;
-  let lastAdvanceAt = Date.now();
-  let lastMediaTime = -1;
-  let sawFrame = false;
-  let clipStartedAt = Date.now();
-  let wakeLock = null;
-  let rafId = 0;
-  let lastSnowAt = 0;
-  let lastBarAt = 0;
-  let lastWakeAt = 0;
-  let lastDebugAt = 0;
-  let cursorAt = 0;
-  let hiddenAt = 0;
   let pausedAt = 0;
-  const booted = Date.now();
-  const boundaryAt = reloadHours > 0 ? booted + reloadHours * 3600 * 1000 : 0;
-  const hardAt = boundaryAt ? boundaryAt + hardExtraMin * 60 * 1000 : 0;
-
-  const flakes = new Array(FLAKES);
+  let hiddenAt = 0;
+  let phase = 'empty';
+  let consecutive = 0;
+  let sameClipRetries = 0;
+  let sawPlaying = false;
+  let sampled = false;
+  let lastProblem = '';
+  let wantSound = false;
+  let retriedMuted = false;
+  let clipStartedAt = Date.now();
+  let lastAdvanceAt = clipStartedAt;
+  let lastMediaTime = -1;
+  let reloadAt = reloadHours > 0 ? Date.now() + reloadHours * 3600 * 1000 : 0;
+  let reloadDue = false;
+  let reloadBusy = false;
+  let reloadCount = 0;
+  let navStuckAt = 0;
+  let pendingDest = 0;
+  let freshBlockedUntil = 0;
+  let wakeLock = null;
+  let wakePending = false;
+  let lastWakeAt = 0;
+  let cursorTimer = 0;
+  let loadTimer = 0;
+  let dwellTimer = 0;
+  let reloadTimer = 0;
+  let pending = null;
   let dbg = null;
 
+  function clearTimer(id) {
+    if (id) clearTimeout(id);
+    return 0;
+  }
+
   function note(msg) {
+    lastProblem = msg;
     store.set('cb_err', new Date().toLocaleTimeString() + ' ' + msg);
   }
 
@@ -110,6 +141,24 @@
     const path = (src || '').split('?')[0];
     const parts = path.split('/');
     return parts[parts.length - 1] || src || 'clip';
+  }
+
+  function posterFor(src) {
+    const path = String(src || '').split('?')[0];
+    return path.replace('/clips/', '/posters/').replace(/\.mp4$/i, '.jpg');
+  }
+
+  function wrap(n) {
+    if (!clips.length) return 0;
+    return ((n % clips.length) + clips.length) % clips.length;
+  }
+
+  function sidelinedCount() {
+    let n = 0;
+    for (const key in posterOnly) {
+      if (posterOnly[key]) n += 1;
+    }
+    return n;
   }
 
   let nyFmt = null;
@@ -251,124 +300,317 @@
       src: clips.length ? clips[index] : '',
       paused: paused,
       days: daysUntilChristmas(parts),
-      failures: failures
+      failures: consecutive,
+      phase: phase,
+      reloads: reloadCount,
+      sidelined: sidelinedCount(),
+      dropped: dropped,
+      problem: lastProblem
     };
   }
 
-  function nextIndex() {
-    if (!clips.length) return 0;
-    return (index + 1) % clips.length;
+  function shiftClocks(from) {
+    if (!from) return;
+    const held = Date.now() - from;
+    clipStartedAt += held;
+    lastAdvanceAt += held;
+    if (navStuckAt) navStuckAt += held;
+    if (pending) pending.mark += held;
   }
 
-  // Full navigation. Returns false when we must stay on this page (offline,
-  // or a failure reload that would reboot-loop). The clip loop keeps going.
-  function navigate(reason, resumeAt, failure) {
-    if (reloading) return true;
-    if (navigator.onLine === false) {
-      pendingReload = reason;
-      note('offline defer ' + reason);
-      return false;
+  function later(gen, ms, run) {
+    dwellTimer = clearTimer(dwellTimer);
+    pending = { gen: gen, left: ms, mark: Date.now(), run: run };
+    if (paused || document.hidden) return;
+    dwellTimer = setTimeout(firePending, ms);
+  }
+
+  function firePending() {
+    dwellTimer = 0;
+    const job = pending;
+    pending = null;
+    if (!job || job.gen !== generation) return;
+    job.run();
+  }
+
+  function freezePending() {
+    if (!pending) {
+      dwellTimer = clearTimer(dwellTimer);
+      return;
     }
-    if (failure) {
-      const last = Number(store.get('cb_reload_at')) || 0;
-      if (Date.now() - last < 180000) {
-        note('reload held ' + reason);
-        return false;
+    dwellTimer = clearTimer(dwellTimer);
+    pending.left = Math.max(0, pending.left - (Date.now() - pending.mark));
+  }
+
+  function thawPending() {
+    if (!pending || dwellTimer || paused || document.hidden) return;
+    pending.mark = Date.now();
+    dwellTimer = setTimeout(firePending, pending.left);
+  }
+
+  function holdFrame() {
+    if (!vid.videoWidth || !vid.videoHeight) return;
+    if (hold.width !== vid.videoWidth || hold.height !== vid.videoHeight) {
+      hold.width = vid.videoWidth;
+      hold.height = vid.videoHeight;
+    }
+    try {
+      holdCtx.drawImage(vid, 0, 0, hold.width, hold.height);
+      hold.classList.add('on');
+    } catch (e) {}
+  }
+
+  function frameHasPicture() {
+    if (!vid.videoWidth || !vid.videoHeight) return false;
+    try {
+      sampleCtx.drawImage(vid, 0, 0, 8, 8);
+      const data = sampleCtx.getImageData(0, 0, 8, 8).data;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] > 12 || data[i + 1] > 12 || data[i + 2] > 12) return true;
       }
+      return false;
+    } catch (e) {
+      return true;
     }
-    reloading = true;
-    pendingReload = '';
-    store.set('cb_reload_at', String(Date.now()));
-    store.set('cb_reason', reason);
-    if (clips.length) store.set('cb_next', String(resumeAt));
-    const url = new URL(location.href);
-    url.searchParams.set('cb', String(Date.now()));
-    location.replace(url.toString());
-    return true;
   }
 
+  function paintBar() {
+    if (phase === 'video' && isFinite(vid.duration) && vid.duration > 0) {
+      bar.style.width = Math.min(100, (100 * vid.currentTime) / vid.duration) + '%';
+      return;
+    }
+    if (pending && (phase === 'still' || phase === 'wait')) {
+      const total = Math.max(1, pending.left);
+      const gone = Date.now() - pending.mark;
+      bar.style.width = Math.min(100, (100 * gone) / total) + '%';
+    }
+  }
+
+  // Stop a poster download. A hung fetch is pointed at a 1px image so the
+  // TV does not keep it open, same as the motivational board.
+  function releaseStill(abort) {
+    still.onload = null;
+    still.onerror = null;
+    still.classList.remove('on');
+    const posterAttr = still.getAttribute('data-poster');
+    if (abort && posterAttr) {
+      still.removeAttribute('data-poster');
+      if (!still.complete) still.src = ABORT_SRC;
+    }
+  }
+
+  // Stop a clip download. Handlers come off first so the empty load is not
+  // counted as a bad file. The element stays in the page.
   function releaseVideo() {
-    // One element. Drop the decoder before the next file. Events that fire
-    // from this empty load are ignored because mediaLive is false.
-    mediaLive = false;
-    armLive = false;
-    seenPlaying = false;
-    expectedSrc = '';
+    vid.onended = null;
+    vid.onplaying = null;
+    vid.onerror = null;
+    vid.ontimeupdate = null;
     try { vid.pause(); } catch (e) {}
     vid.classList.remove('on');
-    vid.removeAttribute('src');
-    vid.src = '';
-    try { vid.load(); } catch (e) {}
+    if ((vid.getAttribute('src') || vid.currentSrc)) {
+      vid.removeAttribute('src');
+      vid.src = '';
+      try { vid.load(); } catch (e) {}
+    }
   }
 
-  function playClip(gen) {
-    if (paused || gen !== generation || reloading) return;
-    if (!wantSound) vid.muted = true;
+  function play(gen) {
+    if (paused || gen !== generation || phase !== 'video') return;
+    if (!wantSound) {
+      vid.muted = true;
+      vid.defaultMuted = true;
+      vid.setAttribute('muted', '');
+    } else {
+      vid.muted = false;
+      vid.defaultMuted = false;
+      vid.removeAttribute('muted');
+    }
     let ret;
     try { ret = vid.play(); } catch (e) { ret = Promise.reject(e); }
-    // Some TV browsers return undefined from play(). Promise.resolve covers that.
     Promise.resolve(ret).then(() => {
       if (gen !== generation) return;
       if (paused) {
         try { vid.pause(); } catch (e) {}
-        return;
       }
-      vid.classList.add('on');
-      lastAdvanceAt = Date.now();
     }).catch((err) => {
-      if (gen !== generation || paused || reloading) return;
+      if (gen !== generation || paused || phase !== 'video') return;
       if (err && err.name === 'AbortError') return;
-      // Autoplay blocked, or the muted flag did not stick. One muted retry.
       if (!retriedMuted) {
         retriedMuted = true;
         wantSound = false;
-        vid.muted = true;
-        vid.defaultMuted = true;
         soundBtn.textContent = '\uD83D\uDD07';
         soundBtn.setAttribute('aria-label', 'Turn sound on');
-        playClip(gen);
+        play(gen);
         return;
       }
-      recover('playback rejected ' + labelOf(clips[index]));
+      giveUp('playback rejected ' + labelOf(expectedSrc));
     });
   }
 
-  function recover(reason) {
-    if (reloading || pendingRecover) return;
-    if (failedGen === generation) return;
-    failedGen = generation;
-    pendingRecover = reason;
-    note(reason);
-    startLoop();
+  function armLoad(gen) {
+    loadTimer = clearTimer(loadTimer);
+    if (paused || document.hidden || phase !== 'video' || sawPlaying) return;
+    const left = loadMs - (Date.now() - clipStartedAt);
+    if (left <= 0) {
+      giveUp('load timeout ' + labelOf(expectedSrc));
+      return;
+    }
+    loadTimer = setTimeout(() => {
+      loadTimer = 0;
+      if (gen !== generation || phase !== 'video') return;
+      giveUp('load timeout ' + labelOf(expectedSrc));
+    }, left);
   }
 
-  function applyRecover(reason) {
-    if (failedGen !== generation || reloading) return;
-    failures += 1;
+  function dropAndContinue() {
+    const src = clips[index];
+    clips.splice(index, 1);
+    if (src) delete posterOnly[src];
+    dropped += 1;
+    loadTimer = clearTimer(loadTimer);
+    dwellTimer = clearTimer(dwellTimer);
+    pending = null;
+    releaseStill(true);
+    if (!clips.length) {
+      index = 0;
+      showEmpty();
+      return;
+    }
+    if (index >= clips.length) index = 0;
+    show(index);
+  }
+
+  function armPoster(gen, poster) {
+    phase = 'still';
+    releaseStill(true);
+    loadTimer = clearTimer(loadTimer);
+    function goOn() {
+      if (gen !== generation) return;
+      show(index + 1);
+    }
+    function posterFailed() {
+      if (gen !== generation || phase !== 'still') return;
+      loadTimer = clearTimer(loadTimer);
+      releaseStill(true);
+      dropAndContinue();
+    }
+    loadTimer = setTimeout(posterFailed, loadMs);
+    still.onload = () => {
+      if (gen !== generation || phase !== 'still') return;
+      if (still.getAttribute('data-poster') !== poster || still.naturalWidth < 2) return;
+      loadTimer = clearTimer(loadTimer);
+      still.classList.add('on');
+      hold.classList.remove('on');
+      later(gen, stillSeconds * 1000, goOn);
+      publish();
+    };
+    still.onerror = posterFailed;
+    if (still.getAttribute('data-poster') === poster && still.complete && still.naturalWidth) {
+      loadTimer = clearTimer(loadTimer);
+      still.classList.add('on');
+      later(gen, stillSeconds * 1000, goOn);
+      publish();
+      return;
+    }
+    still.setAttribute('data-poster', poster);
+    still.src = poster;
     publish();
-    const resumeAt = nextIndex();
-    if (failures >= FAILURES_BEFORE_RELOAD) {
-      failures = 0;
-      if (navigate('failures ' + reason, resumeAt, true)) return;
-    } else if (reloadDue) {
-      if (navigate('scheduled', resumeAt, false)) return;
-    }
-    goTo(index + 1);
   }
 
-  function goTo(n) {
-    if (fresh && clips.length > 1) {
-      const next = ((n % clips.length) + clips.length) % clips.length;
-      if (navigate('fresh', next, false)) return;
+  function giveUp(reason) {
+    if (phase !== 'video') return;
+    note(reason);
+    consecutive += 1;
+    holdFrame();
+    const code = vid.error ? vid.error.code : 0;
+    const offline = navigator.onLine === false;
+    generation += 1;
+    const gen = generation;
+    loadTimer = clearTimer(loadTimer);
+    dwellTimer = clearTimer(dwellTimer);
+    pending = null;
+    releaseVideo();
+    publish();
+    if (offline) {
+      phase = 'wait';
+      const wait = consecutive >= Math.max(1, clips.length) ? FULL_LOOP_WAIT_MS : OFFLINE_GAP_MS;
+      if (wait === FULL_LOOP_WAIT_MS) consecutive = 0;
+      later(gen, wait, () => show(index + 1));
+      publish();
+      return;
     }
-    show(n);
+    if (code === 2 && sameClipRetries < 1) {
+      sameClipRetries += 1;
+      phase = 'wait';
+      later(gen, NETWORK_RETRY_MS, () => show(index));
+      publish();
+      return;
+    }
+    sameClipRetries = 0;
+    // Keep the picture, but stop opening the decoder on this file until
+    // the next page load. A poster that also fails is removed below.
+    if (expectedSrc) posterOnly[expectedSrc] = true;
+    armPoster(gen, posterFor(expectedSrc));
   }
 
-  function advance(gen) {
-    if (gen != null && gen !== generation) return;
-    if (!clips.length || reloading) return;
-    if (reloadDue && navigate('scheduled', nextIndex(), false)) return;
-    goTo(index + 1);
+  function deferReload(reason) {
+    reloadBusy = false;
+    reloadDue = false;
+    navStuckAt = 0;
+    freshBlockedUntil = Date.now() + RELOAD_RETRY_MS;
+    if (reloadHours > 0) reloadAt = Date.now() + RELOAD_RETRY_MS;
+    note('reload deferred ' + reason);
+  }
+
+  function probe() {
+    // Same rule the previous player had, which the motivational board does not:
+    // never navigate while the TV is offline. A failed fetch also stays here,
+    // so a timed-out document load cannot replace the slideshow.
+    if (navigator.onLine === false || typeof AbortController !== 'function') {
+      return Promise.resolve(false);
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const href = new URL('index.html', location.href).toString();
+    return fetch(href, { cache: 'no-store', signal: ctrl.signal })
+      .then((res) => res.ok)
+      .catch(() => false)
+      .finally(() => clearTimeout(timer));
+  }
+
+  function beginReload(reason, dest) {
+    if (reloadBusy) return;
+    if (navigator.onLine === false) {
+      deferReload('offline ' + reason);
+      show(dest);
+      return;
+    }
+    reloadBusy = true;
+    phase = 'wait';
+    pendingDest = dest;
+    loadTimer = clearTimer(loadTimer);
+    dwellTimer = clearTimer(dwellTimer);
+    pending = null;
+    holdFrame();
+    try { vid.pause(); } catch (e) {}
+    publish();
+    probe().then((ok) => {
+      if (!ok) {
+        deferReload(reason);
+        show(dest);
+        return;
+      }
+      store.set('cb_reload_at', String(Date.now()));
+      store.set('cb_reason', reason);
+      if (clips.length) store.set('cb_next', String(dest));
+      reloadCount += 1;
+      publish();
+      navStuckAt = Date.now();
+      const url = new URL(location.href);
+      url.searchParams.set('cb', String(Date.now()));
+      location.replace(url.toString());
+    });
   }
 
   function show(n) {
@@ -376,30 +618,88 @@
       showEmpty();
       return;
     }
-    pendingRecover = '';
+    const dest = wrap(n);
+    const played = phase === 'video' && sawPlaying;
+    const wantFresh = fresh && played && Date.now() >= freshBlockedUntil;
+    if (!reloadBusy && (reloadDue || wantFresh)) {
+      beginReload(reloadDue ? 'scheduled' : 'fresh', dest);
+      return;
+    }
     generation += 1;
     const gen = generation;
-    releaseVideo();
-    index = ((n % clips.length) + clips.length) % clips.length;
-    const src = clips[index];
-    expectedSrc = src;
+    loadTimer = clearTimer(loadTimer);
+    dwellTimer = clearTimer(dwellTimer);
+    pending = null;
+    index = dest;
+    expectedSrc = clips[index];
+    releaseStill(false);
+    still.classList.remove('on');
+    holdFrame();
     counter.style.opacity = '';
     counter.textContent = (index + 1) + ' / ' + clips.length;
     bar.style.width = '0%';
-    lastMediaTime = -1;
-    sawFrame = false;
-    lastAdvanceAt = Date.now();
-    clipStartedAt = lastAdvanceAt;
+    if (performance.clearResourceTimings) performance.clearResourceTimings();
+    if (posterOnly[expectedSrc]) {
+      releaseVideo();
+      armPoster(gen, posterFor(expectedSrc));
+      return;
+    }
+    phase = 'video';
+    sawPlaying = false;
+    sampled = false;
     retriedMuted = false;
-    vid.muted = !wantSound;
+    const now = Date.now();
+    clipStartedAt = now;
+    lastAdvanceAt = now;
+    lastMediaTime = -1;
+    releaseVideo();
+    vid.onended = () => {
+      if (gen !== generation || phase !== 'video') return;
+      consecutive = 0;
+      sameClipRetries = 0;
+      show(index + 1);
+    };
+    vid.onplaying = () => {
+      if (gen !== generation || phase !== 'video') return;
+      sawPlaying = true;
+      consecutive = 0;
+      sameClipRetries = 0;
+      loadTimer = clearTimer(loadTimer);
+      vid.classList.add('on');
+      hold.classList.remove('on');
+      still.classList.remove('on');
+      lastAdvanceAt = Date.now();
+      lastMediaTime = vid.currentTime || 0;
+      publish();
+    };
+    vid.onerror = () => {
+      if (gen !== generation || phase !== 'video') return;
+      const code = vid.error ? vid.error.code : 0;
+      if (code === 1) return;
+      giveUp('error ' + labelOf(expectedSrc));
+    };
+    vid.ontimeupdate = () => {
+      if (gen !== generation || phase !== 'video') return;
+      paintBar();
+    };
+    vid.src = expectedSrc;
+    if (phase !== 'video') return;
+    if (vid.error && vid.error.code !== 1) {
+      giveUp('error ' + labelOf(expectedSrc));
+      return;
+    }
+    armLoad(gen);
     publish();
-    vid.src = src;
-    armLive = true;
-    if (paused) return;
-    playClip(gen);
+    if (!paused && !document.hidden) play(gen);
   }
 
   function showEmpty() {
+    phase = 'empty';
+    generation += 1;
+    loadTimer = clearTimer(loadTimer);
+    dwellTimer = clearTimer(dwellTimer);
+    pending = null;
+    releaseStill(true);
     releaseVideo();
     counter.textContent = window.CLIPS ? 'No clips yet' : 'Playlist missing';
     counter.style.opacity = '1';
@@ -407,71 +707,78 @@
     publish();
   }
 
-  function onEnded() {
-    if (!mediaLive || reloading) return;
-    if ((vid.getAttribute('src') || '') !== expectedSrc) return;
-    failures = 0;
-    lastAdvanceAt = Date.now();
-    publish();
-    advance(generation);
+  function checkPlayback(wall) {
+    if (paused || phase !== 'video' || reloadBusy) return;
+    if (!sawPlaying) {
+      if (wall - clipStartedAt >= loadMs) giveUp('load timeout ' + labelOf(expectedSrc));
+      return;
+    }
+    const t = vid.currentTime || 0;
+    if (t > lastMediaTime + 0.05) {
+      lastMediaTime = t;
+      lastAdvanceAt = wall;
+      if (!sampled && t > 2) {
+        sampled = true;
+        if (!frameHasPicture()) {
+          giveUp('blank frames ' + labelOf(expectedSrc));
+          return;
+        }
+      }
+    }
+    if (wall - clipStartedAt >= maxClip * 1000) {
+      note('max clip ' + labelOf(expectedSrc));
+      consecutive = 0;
+      show(index + 1);
+      return;
+    }
+    if (wall - lastAdvanceAt >= stallSeconds * 1000) {
+      giveUp('frozen ' + labelOf(expectedSrc));
+    }
   }
-
-  function onPlaying() {
-    if ((vid.getAttribute('src') || '') !== expectedSrc) return;
-    seenPlaying = true;
-    vid.classList.add('on');
-    lastAdvanceAt = Date.now();
-  }
-
-  function onProblem(ev) {
-    if (!mediaLive || reloading) return;
-    const current = vid.getAttribute('src') || '';
-    if (!current || current !== expectedSrc) return;
-    if (ev.type !== 'error' && !seenPlaying) return;
-    // A brief stall while the playhead is still moving is buffering, not a dead clip.
-    if (ev.type === 'stalled' && Date.now() - lastAdvanceAt < 2000) return;
-    recover(ev.type + ' ' + labelOf(current));
-  }
-
-  vid.addEventListener('ended', onEnded);
-  vid.addEventListener('playing', onPlaying);
-  vid.addEventListener('error', onProblem);
-  vid.addEventListener('stalled', onProblem);
-  vid.addEventListener('abort', onProblem);
-  vid.addEventListener('emptied', onProblem);
 
   function togglePause() {
     paused = !paused;
     pauseBtn.textContent = paused ? '\u25b6' : '\u2161';
     pauseBtn.setAttribute('aria-label', paused ? 'Resume slideshow' : 'Pause slideshow');
     publish();
-    if (!clips.length) return;
     if (paused) {
       pausedAt = Date.now();
-      lastAdvanceAt = pausedAt;
+      freezePending();
+      loadTimer = clearTimer(loadTimer);
       try { vid.pause(); } catch (e) {}
       return;
     }
     if (pausedAt) {
-      clipStartedAt += Date.now() - pausedAt;
+      shiftClocks(pausedAt);
       pausedAt = 0;
     }
-    lastAdvanceAt = Date.now();
-    retriedMuted = false;
-    playClip(generation);
+    thawPending();
+    if (phase === 'video') {
+      if (!sawPlaying) armLoad(generation);
+      play(generation);
+    }
   }
 
   function toggleSound() {
     wantSound = !wantSound;
     retriedMuted = !wantSound;
     vid.muted = !wantSound;
-    soundBtn.textContent = vid.muted ? '\uD83D\uDD07' : '\uD83D\uDD0A';
-    soundBtn.setAttribute('aria-label', vid.muted ? 'Turn sound on' : 'Turn sound off');
-    if (wantSound && !paused && clips.length) playClip(generation);
+    vid.defaultMuted = !wantSound;
+    if (wantSound) vid.removeAttribute('muted');
+    else vid.setAttribute('muted', '');
+    soundBtn.textContent = wantSound ? '\uD83D\uDD0A' : '\uD83D\uDD07';
+    soundBtn.setAttribute('aria-label', wantSound ? 'Turn sound off' : 'Turn sound on');
+    if (wantSound && !paused && phase === 'video') play(generation);
   }
 
-  document.getElementById('next').onclick = () => advance(generation);
-  document.getElementById('prev').onclick = () => show(index - 1);
+  document.getElementById('next').onclick = () => {
+    if (!clips.length || reloadBusy) return;
+    show(index + 1);
+  };
+  document.getElementById('prev').onclick = () => {
+    if (!clips.length || reloadBusy) return;
+    show(index - 1);
+  };
   pauseBtn.onclick = togglePause;
   soundBtn.onclick = (e) => {
     e.stopPropagation();
@@ -487,194 +794,131 @@
     const key = (e.key || '').toLowerCase();
     if (key === 'arrowright' || key === ' ') {
       e.preventDefault();
-      advance(generation);
+      if (clips.length && !reloadBusy) show(index + 1);
     } else if (key === 'arrowleft') {
       e.preventDefault();
-      show(index - 1);
+      if (clips.length && !reloadBusy) show(index - 1);
     } else if (key === 'p') togglePause();
     else if (key === 'm') toggleSound();
     else if (key === 'f') document.getElementById('full').click();
   });
 
   function pokeCursor() {
-    cursorAt = Date.now();
     if (!stage.classList.contains('awake')) stage.classList.add('awake');
+    cursorTimer = clearTimer(cursorTimer);
+    cursorTimer = setTimeout(() => {
+      cursorTimer = 0;
+      stage.classList.remove('awake');
+    }, CURSOR_IDLE_MS);
   }
   stage.addEventListener('pointermove', pokeCursor);
   stage.addEventListener('pointerdown', pokeCursor);
 
   function buildSnow() {
+    if (reduceMotion) return;
     for (let n = 0; n < FLAKES; n++) {
       const el = document.createElement('span');
       el.className = 'flake';
-      el.style.left = ((n * 5.7) % 100) + '%';
-      el.style.opacity = reduceMotion ? '0' : String(0.28 + (n % 5) * 0.1);
       const size = (4 + (n % 4) * 2) + 'px';
+      el.style.left = ((n * 5.7) % 100) + '%';
       el.style.width = size;
       el.style.height = size;
+      el.style.opacity = String(0.28 + (n % 5) * 0.1);
+      el.style.animationDuration = (14 + (n % 9)) + 's';
+      el.style.animationDelay = (-(n * 0.85)) + 's';
       fx.appendChild(el);
-      flakes[n] = {
-        el: el,
-        dur: 14 + (n % 9),
-        phase: n * 0.85
-      };
-    }
-  }
-
-  function stepSnow(now) {
-    if (reduceMotion) return;
-    const t = now / 1000;
-    for (let n = 0; n < FLAKES; n++) {
-      const flake = flakes[n];
-      const p = ((t + flake.phase) % flake.dur) / flake.dur;
-      flake.el.style.transform = 'translateY(' + (-8 + p * 118).toFixed(2) + 'vh)';
     }
   }
 
   async function wake() {
-    if (!('wakeLock' in navigator) || document.hidden) return;
+    if (wakePending || !('wakeLock' in navigator) || document.hidden) return;
+    if (wakeLock && !wakeLock.released) return;
+    wakePending = true;
     try {
-      if (wakeLock && !wakeLock.released) return;
       wakeLock = await navigator.wakeLock.request('screen');
-    } catch (e) {}
+    } catch (e) {
+      wakeLock = null;
+    }
+    wakePending = false;
   }
 
-  function stepPlayer(now) {
+  function paintDebug(wall) {
+    if (!dbg) return;
+    const up = Math.round((wall - Number(store.get('cb_since'))) / 60000);
+    dbg.textContent = 'clip: ' + (clips.length ? (index + 1) + '/' + clips.length + '  ' + labelOf(clips[index]) : 'none')
+      + '\nphase: ' + phase
+      + '\nrunning: ' + up + ' min'
+      + '\npage loads: ' + store.get('cb_loads')
+      + '\nsidelined: ' + sidelinedCount()
+      + '\nlast problem: ' + (store.get('cb_err') || 'none');
+  }
+
+  function onTick() {
     const wall = Date.now();
-    if (armLive) {
-      armLive = false;
-      mediaLive = true;
-      if (vid.error && (vid.getAttribute('src') || '') === expectedSrc && expectedSrc) {
-        recover('error ' + labelOf(expectedSrc));
-      }
-    }
-
-    if (cursorAt && stage.classList.contains('awake') && wall - cursorAt > CURSOR_IDLE_MS) {
-      stage.classList.remove('awake');
-    }
-
-    if (boundaryAt && !reloadDue && wall >= boundaryAt) reloadDue = true;
-    if (hardAt && wall >= hardAt) {
-      if (navigate('hard', nextIndex(), false)) return;
-    }
-
-    if (wall - lastWakeAt >= 60000) {
+    if (!document.hidden) paintCountdown();
+    if (debug && !document.hidden) paintDebug(wall);
+    if (wall - lastWakeAt >= RELOAD_TICK_MS) {
       lastWakeAt = wall;
       wake();
     }
-
-    if (debug && dbg && wall - lastDebugAt >= 1000) {
-      lastDebugAt = wall;
-      const up = Math.round((wall - Number(store.get('cb_since'))) / 60000);
-      dbg.textContent = 'clip: ' + (clips.length ? (index + 1) + '/' + clips.length + '  ' + labelOf(clips[index]) : 'none')
-        + '\nrunning: ' + up + ' min'
-        + '\npage loads: ' + store.get('cb_loads')
-        + '\nfailures: ' + failures
-        + '\nlast problem: ' + (store.get('cb_err') || 'none');
-    }
-
-    if (paused || !clips.length || reloading || !expectedSrc) {
-      lastAdvanceAt = wall;
+    if (document.hidden || paused) return;
+    if (navStuckAt && wall - navStuckAt > NAV_GIVE_UP_MS) {
+      const dest = pendingDest;
+      deferReload('navigation stalled');
+      show(dest);
       return;
     }
-
-    if (now - lastBarAt >= 250) {
-      lastBarAt = now;
-      const duration = vid.duration;
-      if (duration && isFinite(duration) && duration > 0) {
-        bar.style.width = Math.min(100, (100 * vid.currentTime) / duration) + '%';
-      }
-      if (vid.currentTime > lastMediaTime + 0.05) {
-        lastMediaTime = vid.currentTime;
-        lastAdvanceAt = wall;
-        if (vid.currentTime > 0.4) {
-          if (failures) {
-            failures = 0;
-            publish();
-          }
-        }
-        if (!sawFrame && vid.currentTime > 1 && vid.readyState >= 2) {
-          if (vid.videoWidth > 0) sawFrame = true;
-          else recover('no frames ' + labelOf(expectedSrc));
-        }
-      }
+    checkPlayback(wall);
+    if (reloadAt && !reloadDue && !reloadBusy && navigator.onLine !== false && wall >= reloadAt) {
+      reloadDue = true;
     }
-
-    if (wall - clipStartedAt > maxClip * 1000) {
-      advance(generation);
-      return;
-    }
-    if (wall - lastAdvanceAt > stallSeconds * 1000) {
-      lastAdvanceAt = wall;
-      recover('frozen ' + labelOf(expectedSrc));
-    }
+    if (phase === 'still' || phase === 'wait') paintBar();
   }
 
-  function frame(now) {
-    rafId = 0;
-    if (document.hidden || reloading) return;
-    if (pendingRecover) {
-      const reason = pendingRecover;
-      pendingRecover = '';
-      applyRecover(reason);
-      if (reloading || document.hidden) return;
+  // One short timeout, scheduled again each minute. A single multi-hour
+  // timeout is what some TV browsers drop. Offline never navigates.
+  function watchReload() {
+    reloadTimer = 0;
+    if (reloadHours <= 0) return;
+    if (navigator.onLine === false) {
+      note('reload held offline');
+    } else if (!reloadDue && !reloadBusy && Date.now() >= reloadAt) {
+      reloadDue = true;
     }
-    if (!reduceMotion && now - lastSnowAt >= 32) {
-      lastSnowAt = now;
-      stepSnow(now);
-    }
-    stepPlayer(now);
-    if (!reloading && !document.hidden) rafId = requestAnimationFrame(frame);
+    reloadTimer = setTimeout(watchReload, RELOAD_TICK_MS);
   }
 
-  function startLoop() {
-    if (rafId || document.hidden || reloading) return;
-    rafId = requestAnimationFrame(frame);
-  }
-
-  function shiftClocks(from) {
-    if (!from) return;
-    const held = Date.now() - from;
-    clipStartedAt += held;
-    lastAdvanceAt += held;
-  }
-
-  function onVisible() {
+  document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      if (rafId) cancelAnimationFrame(rafId);
-      rafId = 0;
       hiddenAt = Date.now();
-      lastAdvanceAt = hiddenAt;
+      freezePending();
+      loadTimer = clearTimer(loadTimer);
+      try { if (phase === 'video') vid.pause(); } catch (e) {}
       return;
     }
-    shiftClocks(hiddenAt);
-    hiddenAt = 0;
+    if (hiddenAt) {
+      shiftClocks(hiddenAt);
+      hiddenAt = 0;
+    }
+    thawPending();
     wake();
     paintCountdown();
-    if (pendingReload || (hardAt && Date.now() >= hardAt)) {
-      navigate(pendingReload || 'hard', nextIndex(), false);
-      return;
+    if (!paused && phase === 'video') {
+      if (!sawPlaying) armLoad(generation);
+      play(generation);
     }
-    if (!paused && expectedSrc && vid.paused && !reloading) playClip(generation);
-    startLoop();
-  }
-
-  addEventListener('online', () => {
-    if (reloading) return;
-    if (pendingReload || (hardAt && Date.now() >= hardAt)) {
-      navigate(pendingReload || 'hard', nextIndex(), false);
-      return;
-    }
-    if (paused || !clips.length) return;
-    if (!expectedSrc || vid.error || vid.networkState === 3) show(index);
-    else if (vid.paused) playClip(generation);
-    startLoop();
   });
 
-  // Log only. Reloading from here used to reboot-loop when play() threw.
-  window.onerror = (msg) => { note('error: ' + msg); };
+  addEventListener('online', () => {
+    if (reloadBusy) return;
+    if (phase === 'wait') {
+      dwellTimer = clearTimer(dwellTimer);
+      pending = null;
+      show(index);
+    }
+  });
 
-  document.addEventListener('visibilitychange', onVisible);
+  window.onerror = (msg) => { note('error: ' + msg); };
 
   if (debug) {
     dbg = document.createElement('div');
@@ -684,22 +928,14 @@
 
   buildSnow();
   paintCountdown();
-  // One interval for the life of the page. A scheduled reload starts a fresh one.
-  let countdownTimer = 0;
-  function startCountdown() {
-    if (countdownTimer) return;
-    countdownTimer = setInterval(() => {
-      if (document.hidden) return;
-      paintCountdown();
-    }, 1000);
-  }
-  startCountdown();
   lastWakeAt = Date.now();
   wake();
-  startLoop();
+  watchReload();
+  setInterval(() => {
+    try { onTick(); } catch (e) { note('tick ' + (e && e.message ? e.message : e)); }
+  }, 1000);
 
   function startIndex() {
-    // ?cb= means this load is a board reload. Resume at cb_next, not ?slide=.
     if (!params.has('cb') && params.has('slide')) {
       const q = Number(params.get('slide'));
       if (isFinite(q)) return Math.max(1, Math.floor(q)) - 1;
