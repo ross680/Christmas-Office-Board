@@ -6,11 +6,13 @@
   <meta name="theme-color" content="#07140f" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect fill='%2307140f' width='16' height='16'/%3E%3Ccircle fill='%23f4e4b0' cx='8' cy='8' r='3'/%3E%3C/svg%3E" />
   <title>3R Christmas Office TV</title>
-  <link rel="stylesheet" href="styles.css?v=20261028a" />
+  <link rel="stylesheet" href="styles.css?v=20261215a" />
 </head>
 <body>
   <main id="stage" aria-label="3R Christmas office slideshow">
-    <video id="vid" muted autoplay playsinline preload="metadata"></video>
+    <video id="vid" muted playsinline preload="auto"></video>
+    <canvas id="hold" aria-hidden="true"></canvas>
+    <img id="still" alt="" aria-hidden="true" />
     <div id="fx" aria-hidden="true"></div>
     <div id="fade"></div>
     <div id="progress"><span></span></div>
@@ -25,6 +27,6 @@
     </div>
   </main>
   <script src="clips.js"></script>
-  <script src="app.js?v=20261028a"></script>
+  <script src="app.js?v=20261215a"></script>
 </body>
 </html>
